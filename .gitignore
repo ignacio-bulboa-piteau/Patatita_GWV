@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# PyInstaller
+build/
+*.spec
+dist/
+
+# User settings saved by the app
+postprocessor_settings.json
+
+# Data / generated outputs
+*.xlsx
+*.xls
+*.csv
+
+# Editor
+.vscode/

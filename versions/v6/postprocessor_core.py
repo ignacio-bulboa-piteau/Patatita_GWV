@@ -1,0 +1,582 @@
+from pathlib import Path
+from datetime import datetime
+import math
+import string
+import logging
+
+import numpy as np
+import pandas as pd
+import openpyxl
+from openpyxl.chart import ScatterChart, Reference
+from openpyxl.chart.text import RichText
+from openpyxl.drawing.text import Paragraph, ParagraphProperties, CharacterProperties, Font
+from openpyxl.chart.axis import ChartLines
+from openpyxl.drawing.line import LineProperties
+from openpyxl.chart.series import SeriesLabel
+
+logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+logger = logging.getLogger(__name__)
+
+SINGLE_OBS_COLOR = "FF8A00"
+SINGLE_SIM_COLOR = "3D85C6"
+SINGLE_SENSOR_COLOR = "FF8A00"
+
+MULTI_SENSOR_COLORS = [
+    "00008B",
+    "FF8A00",
+    "7CFC00",
+    "FFDB58",
+    "87CEEB",
+    "90EE90",
+    "D3D3D3",
+    "006400",
+    "FF6961",
+    "8B0000",
+]
+
+
+def ensure_parent_dir(path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+
+def validate_file_exists(path: Path, label: str):
+    if not path.exists():
+        raise FileNotFoundError(f"No existe {label}: {path}")
+
+
+def validate_piezo_columns(df: pd.DataFrame):
+    required = {"Name", "Piezo_name", "Sensor_elevation", "Zone"}
+    missing = required - set(df.columns)
+    if missing:
+        raise ValueError(f"Faltan columnas en piezo info: {missing}")
+
+
+def create_piezo_info_from_target(target_path: Path) -> pd.DataFrame:
+    list_pobs = []
+    with target_path.open("r", encoding="utf-8") as target_file:
+        for line in target_file:
+            if len(line.split(",")) == 1:
+                sensor = line.strip()
+                if sensor:
+                    list_pobs.append(sensor)
+
+    list_pobs = sorted(set(list_pobs))
+    piezo_info = pd.DataFrame(list_pobs, columns=["Piezo_name"])
+    piezo_info["Name"] = piezo_info["Piezo_name"]
+    piezo_info["Sensor_elevation"] = np.nan
+    piezo_info["Zone"] = "No_Zone"
+    piezo_info.to_excel("piezo_info_file.xlsx", index=False)
+    return piezo_info
+
+
+def load_piezo_info(config) -> pd.DataFrame:
+    if config["use_piezo_info_file"]:
+        validate_file_exists(config["piezo_info_path"], "piezo info file")
+
+        piezo_info = pd.read_excel(config["piezo_info_path"])
+        validate_piezo_columns(piezo_info)
+
+        piezo_info = piezo_info.copy()
+        piezo_info.drop_duplicates(subset="Name", inplace=True)
+        piezo_info["Name"] = piezo_info["Name"].astype(str).str.strip()
+        piezo_info["Piezo_name"] = piezo_info["Piezo_name"].astype(str).str.strip()
+        piezo_info["Zone"] = piezo_info["Zone"].astype(str).str.strip()
+
+        if not config["plot_sensor_elevation"]:
+            piezo_info["Sensor_elevation"] = np.nan
+
+        piezo_info.sort_values(by=["Piezo_name", "Sensor_elevation"], ascending=[True, False], inplace=True)
+        piezo_info.reset_index(drop=True, inplace=True)
+        return piezo_info
+
+    config["plot_sensor_elevation"] = False
+    config["split_zones"] = False
+    return create_piezo_info_from_target(config["target_path"])
+
+
+def parse_target_file(target_path: Path):
+    list_pobs = []
+    pob_dict_obs = {}
+    pob_dict_sim = {}
+
+    i = 0
+    b = 0
+    n_obs = 0
+    n_sim = 0
+    time_obs = []
+    time_sim = []
+    head_obs = []
+    head_sim = []
+    max_value = -1
+
+    with target_path.open("r", encoding="utf-8") as target_file:
+        for line in target_file:
+            parts = line.split(",")
+
+            if len(parts) == 1:
+                sensor = line.strip()
+                if sensor:
+                    list_pobs.append(sensor)
+
+            elif len(parts) == 2 and "Observed" in parts[1]:
+                n_obs = int(parts[0])
+                b = 0
+                time_obs = []
+                head_obs = []
+                max_value = max(max_value, n_obs)
+
+            elif b < n_obs:
+                time_obs.append(int(line.split(",")[0].split(".")[0]))
+                head_obs.append(float(parts[1]))
+                b += 1
+
+            elif len(parts) == 2 and "Computed" in parts[1]:
+                n_sim = int(line.split(",")[0].split(".")[0])
+                i = 0
+                time_sim = []
+                head_sim = []
+                max_value = max(max_value, n_sim)
+
+            elif i <= n_sim:
+                time_sim.append(int(line.split(",")[0].split(".")[0]))
+                head_sim.append(float(parts[1]))
+                i += 1
+                if i == n_sim and list_pobs:
+                    key = list_pobs[-1]
+                    pob_dict_obs[key] = (time_obs, head_obs)
+                    pob_dict_sim[key] = (time_sim, head_sim)
+
+    list_pobs = sorted(set([p.strip() for p in list_pobs if p.strip()]))
+    return list_pobs, pob_dict_obs, pob_dict_sim, max_value
+
+
+def validate_sensors(list_info_pobs, list_pobs):
+    missing = [item for item in list_info_pobs if item not in list_pobs]
+    if missing:
+        raise SystemExit(
+            "Los siguientes sensores del info file no están en el target file:\n"
+            + "\n".join(missing)
+        )
+
+
+def build_sensor_dict(piezo_info, list_pobs, plot_sensor_elevation):
+    if not plot_sensor_elevation:
+        return {sensor: np.nan for sensor in list_pobs}
+
+    sensor_dict = {}
+    for sensor in list_pobs:
+        matches = piezo_info["Sensor_elevation"][piezo_info["Name"] == sensor].values
+        sensor_dict[sensor] = matches[0] if len(matches) > 0 else np.nan
+    return sensor_dict
+
+
+def build_final_df(piezo_info, pob_dict_obs, pob_dict_sim, sensor_dict, initial_date):
+    initial_date = initial_date - pd.Timedelta(days=1)
+    max_value = max(
+        max(len(v[0]) for v in pob_dict_obs.values()) if pob_dict_obs else 0,
+        max(len(v[0]) for v in pob_dict_sim.values()) if pob_dict_sim else 0,
+    )
+
+    final_df = pd.DataFrame(index=range(max_value))
+
+    for pob in piezo_info["Name"]:
+        try:
+            temp_sim_df = pd.DataFrame()
+            temp_obs_df = pd.DataFrame()
+
+            sim_date = pob_dict_sim[pob][0]
+            temp_sim_df[f"Date_{pob}_SIM"] = initial_date + pd.to_timedelta(sim_date, unit="D")
+            temp_sim_df[f"{pob}_SIM"] = pob_dict_sim[pob][1]
+            temp_sim_df[f"{pob}_Sensor"] = sensor_dict[pob]
+
+            obs_date = pob_dict_obs[pob][0]
+            temp_obs_df[f"Date_{pob}_OBS"] = initial_date + pd.to_timedelta(obs_date, unit="D")
+            temp_obs_df[f"{pob}_OBS"] = pob_dict_obs[pob][1]
+
+            final_df = pd.concat([final_df, temp_obs_df, temp_sim_df], axis=1)
+
+        except KeyError as e:
+            raise KeyError(f"Sensor '{e.args[0]}' is missing in the target data file")
+
+    return final_df
+
+
+def export_update_file(final_df, update_path):
+    ensure_parent_dir(update_path)
+    workbook = openpyxl.Workbook()
+    sheet = workbook.active
+
+    data = final_df.copy()
+    list_of_lists = data.values.tolist()
+    list_of_lists.insert(0, list(data.columns))
+
+    for line in list_of_lists:
+        sheet.append(line)
+
+    workbook.save(update_path)
+
+
+def get_excel_cell(row, col):
+    col_letter = string.ascii_uppercase[(col - 1) % 26]
+    quotient = (col - 1) // 26
+    if quotient > 0:
+        col_letter = string.ascii_uppercase[quotient - 1] + col_letter
+    return f"{col_letter}{row}"
+
+
+def line_plot(plots, lines):
+    plot_list = []
+    if plots > lines:
+        n_plots = plots / lines
+        if (math.ceil(n_plots) - n_plots) == 0:
+            for _ in range(int(lines)):
+                plot_list.append(math.ceil(n_plots))
+        else:
+            for _ in range(int(lines)):
+                plot_list.append(math.ceil(n_plots))
+            plot_list.append(plots - math.floor(n_plots) * lines)
+    else:
+        raise ValueError("Number of lines greater than number of plots: ABORT")
+    return plot_list
+
+
+def line_plot_positions(plots, lines):
+    positions = []
+    plot_list = line_plot(plots, lines)
+    row_start = 2
+    for line in range(lines):
+        col_start = 1
+        for _ in range(plot_list[line]):
+            positions.append((row_start, col_start))
+            col_start += 10
+        row_start += 20
+    return positions
+
+
+def line_name_positions(positions):
+    return [(position[0] - 1, position[1] + 4) for position in positions]
+
+
+def get_n_values(data):
+    return [len(col.dropna()) for _, col in data.items()]
+
+
+def get_max_values(data):
+    return [col.max() for _, col in data.items()]
+
+
+def get_min_values(data):
+    return [col.min() for _, col in data.items()]
+
+
+def scale_y_max(num, adjust):
+    if num >= 100:
+        return (num // 100) * 100 + adjust
+    elif num >= 10:
+        return (num // 10) * 10 + 10
+    return num
+
+
+def scale_y_min(num, adjust):
+    if num >= 100:
+        scaled_num = (num // 100) * 100 - adjust
+        return scaled_num if scaled_num >= 0 else num
+    elif num >= 10:
+        scaled_num = (num // 10) * 10 - 10
+        return scaled_num if scaled_num >= 0 else num
+    return num
+
+
+def to_multipiezo_dict(df):
+    for column in df.columns:
+        if column in ["Zone", "Name", "Piezo_name"]:
+            df[column] = df[column].astype(str).str.strip()
+
+    sensor_dict = {}
+    for piezo in df["Piezo_name"].unique():
+        sensor_names = df[df["Piezo_name"] == piezo]["Name"].tolist()
+        if len(sensor_names) > 1:
+            for sensor in sensor_names:
+                sensor_dict[sensor] = sensor_names
+    return sensor_dict
+
+
+def sort_sensors_by_elevation(sensor_list, piezo_info):
+    temp = []
+    for sensor in sensor_list:
+        values = piezo_info.loc[piezo_info["Name"] == sensor, "Sensor_elevation"].values
+        elevation = values[0] if len(values) > 0 else np.nan
+        temp.append((sensor, elevation))
+    temp = sorted(temp, key=lambda x: (np.inf if pd.isna(x[1]) else x[1]))
+    return [sensor for sensor, _ in temp]
+
+
+def zones(df):
+    zonas_unicas = df["Zone"].unique()
+    valores_por_zona = {}
+    zone_position = {}
+    for zona in zonas_unicas:
+        df_zona = df[df["Zone"] == zona]
+        valores_sensor = df_zona["Name"].unique()
+        valores_por_zona[zona] = list(valores_sensor)
+        zone_position[zona] = 0
+    return valores_por_zona, zonas_unicas, zone_position
+
+
+def style_chart(chart, config, title):
+    font = Font(typeface=config["chart_title_font"])
+    cp = CharacterProperties(latin=font, sz=config["chart_title_size"], b=config["chart_title_bold"])
+    pp = ParagraphProperties(defRPr=cp)
+    chart.title = title
+    chart.title.tx.rich.p[0].pPr = pp
+
+    chart.x_axis.majorUnit = config["x_mayor_unit"]
+    chart.x_axis.scaling.min = config["x_min"]
+    chart.x_axis.scaling.max = config["x_max"]
+    font_ = Font(typeface=config["x_title_font"])
+    cp = CharacterProperties(sz=config["x_title_size"], latin=font_)
+    chart.x_axis.txPr = RichText(p=[Paragraph(pPr=ParagraphProperties(defRPr=cp), endParaRPr=cp)])
+    chart.x_axis.txPr.properties.rot = "-2700000"
+    chart.x_axis.number_format = config["x_label_format"]
+    chart.x_axis.majorTimeUnit = config["x_time_unit"]
+
+    font_ = Font(typeface=config["y_label_font"])
+    cp = CharacterProperties(sz=config["y_label_size"], latin=font_)
+    chart.y_axis.txPr = RichText(p=[Paragraph(pPr=ParagraphProperties(defRPr=cp), endParaRPr=cp)])
+
+    chart.y_axis.title = config["y_title"]
+    font = Font(typeface=config["y_title_font"])
+    cp = CharacterProperties(latin=font, sz=config["y_title_size"], b=config["y_title_bold"])
+    pp = ParagraphProperties(defRPr=cp)
+    chart.y_axis.title.tx.rich.p[0].pPr = pp
+
+    chart.legend.position = config["legend_pos"]
+    font = Font(typeface=config["legend_font"])
+    cp = CharacterProperties(latin=font, sz=700, b=config["legend_bold"])
+    pp = ParagraphProperties(defRPr=cp)
+    chart.legend.textProperties = RichText(p=[Paragraph(pPr=pp, endParaRPr=cp)])
+
+    chart.width = 15
+    chart.height = 10
+
+    line_prop = LineProperties(prstDash="dash")
+    spPr = openpyxl.chart.shapes.GraphicalProperties(solidFill="FFA94D", ln=line_prop)
+    chart.y_axis.majorGridlines = ChartLines(spPr)
+
+
+def make_series(title, y_ref, x_ref):
+    series = openpyxl.chart.Series(y_ref, x_ref)
+    series.tx = SeriesLabel(v=title)
+    return series
+
+
+def main_process(config, log_callback=print):
+    validate_file_exists(config["target_path"], "target file")
+
+    log_callback("Cargando piezo info...\n")
+    piezo_info = load_piezo_info(config)
+
+    log_callback("Procesando target file...\n")
+    list_pobs, pob_dict_obs, pob_dict_sim, _ = parse_target_file(config["target_path"])
+
+    list_info_pobs = list(piezo_info["Name"].unique())
+    validate_sensors(list_info_pobs, list_pobs)
+
+    sensor_dict = build_sensor_dict(piezo_info, list_info_pobs, config["plot_sensor_elevation"])
+    final_df = build_final_df(piezo_info, pob_dict_obs, pob_dict_sim, sensor_dict, config["initial_date"])
+
+    if config["only_update_file"]:
+        log_callback("Generando update file...\n")
+        export_update_file(final_df, config["update_path"])
+        log_callback(f"Archivo generado: {config['update_path']}\n")
+        return
+
+    log_callback("Generando chart workbook...\n")
+    data = final_df.copy()
+    list_of_lists = data.values.tolist()
+    list_of_lists.insert(0, list(data.columns))
+
+    workbook = openpyxl.Workbook()
+    sheet = workbook.active
+    sheet.title = "Data"
+
+    for line in list_of_lists:
+        sheet.append(line)
+
+    if not config["split_zones"]:
+        chart_sheet = workbook.create_sheet("Chart Sheet")
+
+    n_pobs = int(len(data.columns) / 5)
+    n_values = get_n_values(data)
+    y_max_values = get_max_values(data)
+    y_min_values = get_min_values(data)
+
+    if config["split_zones"]:
+        _, zone_values, zone_positions = zones(piezo_info)
+        dict_sheets = {zone: workbook.create_sheet(zone) for zone in zone_values}
+
+    multipiezo_dict = to_multipiezo_dict(piezo_info)
+    multipiezo_names = list(multipiezo_dict.keys())
+
+    positions = line_plot_positions(max(n_pobs, 1), config["number_of_lines"])
+    name_positions = line_name_positions(positions)
+    excel_positions = [get_excel_cell(position[0], position[1]) for position in positions]
+
+    plotted_groups = []
+    new_pos_idx = 0
+    pos_counter = 0
+
+    for pob_idx in range(int(n_pobs)):
+        chart = ScatterChart()
+        sensor_name = piezo_info["Name"].tolist()[pob_idx]
+
+        if sensor_name in multipiezo_names and sensor_name not in plotted_groups:
+            group_sensors = sort_sensors_by_elevation(multipiezo_dict[sensor_name], piezo_info)
+            plotted_groups += group_sensors
+            new_counter = 0
+            final_max_y = []
+            final_min_y = []
+
+            for sensor in group_sensors:
+                base_col = (pob_idx + new_counter) * 5
+                color = MULTI_SENSOR_COLORS[new_counter % len(MULTI_SENSOR_COLORS)]
+
+                x_values = Reference(sheet, min_col=base_col + 1, min_row=2, max_row=n_values[base_col] + 1)
+                y_values = Reference(sheet, min_col=base_col + 2, min_row=2, max_row=n_values[base_col + 1] + 1)
+                x2_values = Reference(sheet, min_col=base_col + 3, min_row=2, max_row=n_values[base_col + 2] + 1)
+                y2_values = Reference(sheet, min_col=base_col + 4, min_row=2, max_row=n_values[base_col + 3] + 1)
+                y3_values = Reference(sheet, min_col=base_col + 5, min_row=2, max_row=n_values[base_col + 4] + 1)
+
+                if config["plot_sensor_elevation"] and config["plot_obs"]:
+                    min_y = min([y_min_values[base_col + 1], y_min_values[base_col + 3], y_min_values[base_col + 4]])
+                    max_y = max([y_max_values[base_col + 1], y_max_values[base_col + 3], y_max_values[base_col + 4]])
+                elif (not config["plot_sensor_elevation"]) and config["plot_obs"]:
+                    min_y = min([y_min_values[base_col + 1], y_min_values[base_col + 3]])
+                    max_y = max([y_max_values[base_col + 1], y_max_values[base_col + 3]])
+                elif config["plot_sensor_elevation"] and (not config["plot_obs"]):
+                    min_y = min([y_min_values[base_col + 3], y_min_values[base_col + 4]])
+                    max_y = max([y_max_values[base_col + 3], y_max_values[base_col + 4]])
+                else:
+                    min_y = y_min_values[base_col + 3]
+                    max_y = y_max_values[base_col + 3]
+
+                final_min_y.append(min_y)
+                final_max_y.append(max_y)
+
+                series_obs = make_series(f"{sensor} OBS", y_values, x_values)
+                series_obs.marker.graphicalProperties.noFill = True
+                series_obs.marker.graphicalProperties.line.solidFill = color
+                series_obs.graphicalProperties.line.noFill = True
+                series_obs.marker.symbol = "circle"
+                series_obs.marker.size = 6
+
+                series_sim = make_series(f"{sensor} SIM", y2_values, x2_values)
+                series_sim.graphicalProperties.line.solidFill = color
+
+                if config["plot_sensor_elevation"]:
+                    series_sensor = make_series(f"{sensor} Sensor", y3_values, x2_values)
+                    series_sensor.graphicalProperties.line.dashStyle = "dash"
+                    series_sensor.graphicalProperties.line.width = 1000 / 0.08 * 1.5
+                    series_sensor.graphicalProperties.line.solidFill = color
+
+                if config["plot_obs"]:
+                    chart.series.append(series_obs)
+                chart.series.append(series_sim)
+                if config["plot_sensor_elevation"]:
+                    chart.series.append(series_sensor)
+
+                new_counter += 1
+
+            title = piezo_info["Piezo_name"][piezo_info["Name"] == sensor_name].values[0]
+            style_chart(chart, config, title)
+
+            if config["scale_y_axis"]:
+                chart.y_axis.scaling.min = scale_y_min(min(final_min_y), config["scale_y_axis_min_ajust"])
+                chart.y_axis.scaling.max = scale_y_max(max(final_max_y), config["scale_y_axis_max_ajust"])
+
+            if config["split_zones"]:
+                zone = piezo_info[piezo_info["Name"] == sensor_name]["Zone"].values[0]
+                split_sheet = dict_sheets[zone]
+                split_counter = zone_positions[zone]
+                split_sheet.add_chart(chart, excel_positions[split_counter])
+                split_sheet.cell(name_positions[split_counter][0], name_positions[split_counter][1]).value = title
+                zone_positions[zone] += 1
+            else:
+                chart_sheet.add_chart(chart, excel_positions[pos_counter])
+                chart_sheet.cell(name_positions[new_pos_idx][0], name_positions[new_pos_idx][1]).value = title
+                pos_counter += 1
+                new_pos_idx += 1
+
+        elif sensor_name not in multipiezo_names:
+            base_col = pob_idx * 5
+            final_max_y = []
+            final_min_y = []
+
+            x_values = Reference(sheet, min_col=base_col + 1, min_row=2, max_row=n_values[base_col] + 1)
+            y_values = Reference(sheet, min_col=base_col + 2, min_row=2, max_row=n_values[base_col + 1] + 1)
+            x2_values = Reference(sheet, min_col=base_col + 3, min_row=2, max_row=n_values[base_col + 2] + 1)
+            y2_values = Reference(sheet, min_col=base_col + 4, min_row=2, max_row=n_values[base_col + 3] + 1)
+            x3_values = x2_values
+            y3_values = Reference(sheet, min_col=base_col + 5, min_row=2, max_row=n_values[base_col + 4] + 1)
+
+            if config["plot_sensor_elevation"] and config["plot_obs"]:
+                min_y = min([y_min_values[base_col + 1], y_min_values[base_col + 3], y_min_values[base_col + 4]])
+                max_y = max([y_max_values[base_col + 1], y_max_values[base_col + 3], y_max_values[base_col + 4]])
+            elif (not config["plot_sensor_elevation"]) and config["plot_obs"]:
+                min_y = min([y_min_values[base_col + 1], y_min_values[base_col + 3]])
+                max_y = max([y_max_values[base_col + 1], y_max_values[base_col + 3]])
+            elif config["plot_sensor_elevation"] and (not config["plot_obs"]):
+                min_y = min([y_min_values[base_col + 3], y_min_values[base_col + 4]])
+                max_y = max([y_max_values[base_col + 3], y_max_values[base_col + 4]])
+            else:
+                min_y = y_min_values[base_col + 3]
+                max_y = y_max_values[base_col + 3]
+
+            final_min_y.append(min_y)
+            final_max_y.append(max_y)
+
+            series_obs = make_series(f"{sensor_name} OBS", y_values, x_values)
+            series_obs.marker.graphicalProperties.noFill = True
+            series_obs.marker.graphicalProperties.line.solidFill = SINGLE_OBS_COLOR
+            series_obs.graphicalProperties.line.noFill = True
+            series_obs.marker.symbol = "circle"
+            series_obs.marker.size = 6
+
+            series_sim = make_series(f"{sensor_name} SIM", y2_values, x2_values)
+            series_sim.graphicalProperties.line.solidFill = SINGLE_SIM_COLOR
+
+            if config["plot_sensor_elevation"]:
+                series_sensor = make_series(f"{sensor_name} Sensor", y3_values, x3_values)
+                series_sensor.graphicalProperties.line.dashStyle = "dash"
+                series_sensor.graphicalProperties.line.width = 1000 / 0.08 * 1.5
+                series_sensor.graphicalProperties.line.solidFill = SINGLE_SENSOR_COLOR
+
+            if config["plot_obs"]:
+                chart.series.append(series_obs)
+            chart.series.append(series_sim)
+            if config["plot_sensor_elevation"]:
+                chart.series.append(series_sensor)
+
+            title = sensor_name
+            style_chart(chart, config, title)
+
+            if config["scale_y_axis"]:
+                chart.y_axis.scaling.min = scale_y_min(min(final_min_y), config["scale_y_axis_min_ajust"])
+                chart.y_axis.scaling.max = scale_y_max(max(final_max_y), config["scale_y_axis_max_ajust"])
+
+            if config["split_zones"]:
+                zone = piezo_info[piezo_info["Name"] == sensor_name]["Zone"].values[0]
+                split_sheet = dict_sheets[zone]
+                split_counter = zone_positions[zone]
+                split_sheet.add_chart(chart, excel_positions[split_counter])
+                split_sheet.cell(name_positions[split_counter][0], name_positions[split_counter][1]).value = title
+                zone_positions[zone] += 1
+            else:
+                chart_sheet.add_chart(chart, excel_positions[pos_counter])
+                chart_sheet.cell(name_positions[new_pos_idx][0], name_positions[new_pos_idx][1]).value = title
+                pos_counter += 1
+                new_pos_idx += 1
+
+    ensure_parent_dir(config["plot_output_path"])
+    workbook.save(config["plot_output_path"])
+    log_callback(f"Archivo generado: {config['plot_output_path']}\n")
